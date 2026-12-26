@@ -28,7 +28,7 @@ a model of Apple silicon hardware. Stela currently presents itself as an M2 Mac 
 > [!TIP]
 > **🏆 Testers hall of fame**
 > - [**FASTDROPX**](https://github.com/FASTDROPX): the first real-hardware test, on test build 1. Their boot log found the bug that stopped Stela's sound chip from starting.
-> - [**NikNikovsky**](https://github.com/NikNikovsky): tested on an RTX 3070 with an Intel 600-series board. Their test build 3 log showed the Intel sound chip check that justpainful's fix covers. Heard audio on a physical machine with test build 5.
+> - [**NikNikovsky**](https://github.com/NikNikovsky): tested on an RTX 3070 with an Intel 600-series board. Their test build 3 log showed the Intel sound chip check that justpainful's fix covers. Heard audio on a physical machine with test build 5. Implemented RTL8168H/RTL8111H networking via OpenCode
 > - [**FlookyPupper**](https://github.com/FlookyPupper): tested test build 3 on a Ryzen 5 5600GT with an RTX 3060. Their log led to the AMD sound fix and the clearer sound errors.
 > - [**Libra2393**](https://github.com/Libra2393): tested test build 4 on an RTX 3070 with an Intel Z690 board. Their log was the first to show macOS's sound reaching a PC's sound chip, thanks to the fork's wake-up fix.
 > - [**alpsat0x**](https://github.com/alpsat0x): tested test build 4 with a wireless USB headset on an RTX 4090, which led to USB headset sound in test build 5.
