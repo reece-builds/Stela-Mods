@@ -268,6 +268,14 @@ pub struct Realtek {
     /// Whether Linux's fetch mode was left for a frame that missed its
     /// buffer ([`Realtek::leave_multiple_fetch`]).
     fetch_left: bool,
+    /// Last monotonic time (ms) an RX restart was attempted.
+    last_rx_restart: u64,
+    /// How many RX restarts were attempted.
+    rx_restarts: u32,
+    /// Last observed RX completion count for stall detection.
+    last_rx_taken: u64,
+    /// Last monotonic time (ms) when RX completion count changed.
+    last_rx_progress_ms: u64,
 }
 
 /// How often each receive event was among those acknowledged.
@@ -500,6 +508,10 @@ impl Realtek {
             signalled,
             events: Events::default(),
             fetch_left: false,
+            last_rx_restart: 0,
+            rx_restarts: 0,
+            last_rx_taken: 0,
+            last_rx_progress_ms: 0,
         };
         if !net.receive.linux_layout() {
             net.warnings.push(Warning::PackedReceiveBuffers);
@@ -1079,7 +1091,7 @@ impl Link for Realtek {
             self.signalled,
         );
         let hardware = Hardware::new(&self.device, &self.clock, self.revision, self.function);
-        Some(format!("{line} {}", phy_line(&hardware, &self.warnings)))
+        Some(format!("{line} rx_restarts={} {}", self.rx_restarts, phy_line(&hardware, &self.warnings)))
     }
     fn receive(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
         self.receive_frame(<[u8]>::to_vec)
@@ -1106,6 +1118,7 @@ impl Realtek {
         let frame = self.receive.receive_with(&mut take);
         self.leave_multiple_fetch();
         if frame.is_some() {
+            self.note_rx_progress();
             return Ok(frame);
         }
         // rtl8169_interrupt acknowledges every event it read (rtl_ack_events
@@ -1121,9 +1134,82 @@ impl Realtek {
             self.link.last_phy_poll = None;
             self.update_link()?;
         }
-        let frame = self.receive.receive_with(take);
+        let frame = self.receive.receive_with(&mut take);
         self.leave_multiple_fetch();
-        Ok(frame)
+        if frame.is_some() {
+            self.note_rx_progress();
+            return Ok(frame);
+        }
+        // RTL8168H (XID 541) can wedge RX after RDU: the NIC reports
+        // descriptors unavailable, the ring remains device-owned, and no new
+        // frame completes. Also catch a silent stall (no RDU bit in this read)
+        // where the ring is fully device-owned and no RX progress was made.
+        let now = self.clock.now();
+        let taken = self.receive.taken;
+        if taken != self.last_rx_taken {
+            self.last_rx_taken = taken;
+            self.last_rx_progress_ms = now;
+        } else if self.last_rx_progress_ms == 0 {
+            self.last_rx_progress_ms = now;
+        }
+        let stalled = now.saturating_sub(self.last_rx_progress_ms) > 5_000
+            && self.receive.device_owned() == DESCRIPTORS;
+        let rdu = pending & (RX_DESCRIPTORS_EMPTY | RX_FIFO_OVERFLOW) != 0
+            && self.receive.device_owned() > DESCRIPTORS / 2;
+        if rdu || stalled {
+            let _ = self.restart_rx();
+        }
+        Ok(None)
+    }
+
+    fn note_rx_progress(&mut self) {
+        self.last_rx_taken = self.receive.taken;
+        self.last_rx_progress_ms = self.clock.now();
+    }
+
+    fn restart_rx(&mut self) -> Result<(), LinkError> {
+        const RESTART_COOLDOWN_MS: u64 = 5_000;
+        let now = self.clock.now();
+        if now.saturating_sub(self.last_rx_restart) < RESTART_COOLDOWN_MS {
+            return Ok(());
+        }
+        self.last_rx_restart = now;
+        self.rx_restarts = self.rx_restarts.saturating_add(1);
+        let hardware = Hardware::new(&self.device, &self.clock, self.revision, self.function);
+        let r = hardware.registers;
+        hardware.interrupts_off();
+        let _ = hardware.acknowledge();
+        // Quiesce RX (v40+ path mirrors stop() ordering) without a full MAC reset.
+        if self.revision.version >= 40 {
+            r.write32(MISC, r.read32(MISC) | RXDV_GATED);
+            let _ = self.clock.delay(2_000);
+        }
+        r.write32(RX_CONFIG, r.read32(RX_CONFIG) & !RX_ACCEPT_MASK);
+        // Stop RX only; keep TX enabled so we don't drop guest transmissions.
+        r.write8(COMMAND, TE);
+        r.read8(COMMAND);
+        let _ = self.clock.delay(5_000);
+        self.receive.reset_receive();
+        // Reprogram RX ring pointer and RX config, then re-enable RX.
+        r.write32(RX_HIGH, (self.receive.descriptors.physical() >> 32) as u32);
+        r.write32(RX_LOW, self.receive.descriptors.physical() as u32);
+        r.write16(RX_MAXIMUM, self.receive.receive_maximum());
+        r.write32(
+            RX_CONFIG,
+            receive_config_for(self.revision.version, &self.receive) | RX_ACCEPT,
+        );
+        if self.revision.version >= 40 {
+            r.write32(MISC, r.read32(MISC) & !RXDV_GATED);
+        }
+        fence(Ordering::SeqCst);
+        r.write8(COMMAND, ENABLE);
+        let _ = hardware.acknowledge();
+        if self.signalled {
+            hardware.interrupts_on(SIGNALLED_EVENTS);
+        }
+        // Keep misplaced sticky (reset_receive preserves it) so the
+        // RX_MULTI_EN workaround remains selected by receive_config_for().
+        Ok(())
     }
 
     /// Clears `RX_MULTI_EN` once, after the first completed descriptor
