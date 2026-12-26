@@ -89,6 +89,22 @@ impl Ring {
             false => BUFFER as u32,
         }
     }
+
+    /// Re-offer every receive buffer to the controller and restart the ring
+    /// cursor. Used when the NIC's RX engine has stalled (RDU/FOVW) and no
+    /// longer completes descriptors. Keeps counters so diagnostics preserve
+    /// history and the misplaced-frame workaround stays sticky.
+    pub fn reset_receive(&mut self) {
+        self.next = 0;
+        self.initialize(true);
+    }
+
+    /// Reset a transmit ring after a chip reset. Pending in-flight frames are
+    /// dropped.
+    pub fn reset_transmit(&mut self) {
+        self.next = 0;
+        self.initialize(false);
+    }
     /// RxMaxSize for this ring: Linux's `R8169_RX_BUF_SIZE + 1` for its
     /// layout, else one packed buffer, so no frame passes its own buffer.
     pub fn receive_maximum(&self) -> u16 {
